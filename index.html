@@ -1,0 +1,1334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Merry Christmas</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    background: #02030a;
+    color: #f4f1e8;
+    font-family: Consolas, Menlo, "DejaVu Sans Mono", monospace;
+    text-align: center;
+  }
+  #stage { flex: 1; min-height: 0; position: relative; }
+  #screen { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #fallback {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    color: #f0d58a;
+    font: bold clamp(10px, 2.4vmin, 20px)/1.15 Consolas, Menlo, "DejaVu Sans Mono", monospace;
+  }
+  #fallback[hidden] { display: none; }
+  /* The greeting is drawn in the canvas; this copy is for screen readers. */
+  footer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  body.intro footer { visibility: hidden; }
+  /* Without 3D, the greeting is shown as ordinary text under the character tree. */
+  body.static footer { position: static; width: auto; height: auto; clip-path: none; white-space: normal; visibility: visible; padding: 8px 16px 24px; max-height: 40%; overflow: auto; overflow-wrap: anywhere; }
+  h1 { font-size: clamp(22px, 5vmin, 44px); color: #ffd966; }
+  #from { margin-top: 6px; font-size: clamp(14px, 2.6vmin, 22px); }
+  #from:empty { display: none; }
+  #tap { position: absolute; border: 0; background: none; outline: none; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+  #hint {
+    position: absolute; left: 50%; transform: translateX(-50%); width: max-content; max-width: 96%;
+    pointer-events: none; font-size: clamp(14px, 2.8vmin, 22px); color: #ffe9a8;
+    animation: breathe 1.8s ease-in-out infinite;
+  }
+  #tap[hidden], #hint[hidden] { display: none; }
+  @keyframes breathe { 50% { opacity: 0.45; } }
+  @media (prefers-reduced-motion: reduce) { #hint { animation: none; } }
+</style>
+</head>
+<body>
+
+<main id="stage">
+  <canvas id="screen" role="img" aria-label="A baby polar bear drawn in text characters, walking out into the dark"></canvas>
+  <pre id="fallback" aria-hidden="true" hidden></pre>
+  <button id="tap" type="button" aria-label="아기 북극곰 누르기 (Tap the bear)" hidden></button>
+  <p id="hint" hidden>[ TAP THE BEAR ]</p>
+</main>
+
+<footer>
+  <h1 id="msg" dir="auto">Merry Christmas!</h1>
+  <p id="from" dir="auto"></p>
+</footer>
+
+<script>
+// Greeting and static tree. Kept apart from the 3D code so they work even if it fails.
+(function () {
+  document.body.classList.add('intro'); // the greeting waits until the tree has grown
+  var params = new URLSearchParams(location.search);
+  function read(name, limit) {
+    return Array.from((params.get(name) || '').trim()).slice(0, limit).join('');
+  }
+  var msg = read('msg', 120);
+  var from = read('from', 60);
+  if (msg) {
+    document.getElementById('msg').textContent = msg;
+    document.title = msg;
+  }
+  if (from) document.getElementById('from').textContent = '- ' + from;
+
+  var rows = ['|', '-+-', '|'];
+  [[3, 9], [7, 15], [11, 21]].forEach(function (tier) {
+    for (var w = tier[0], i = 0; w <= tier[1]; w += 2, i++) {
+      var row = '';
+      for (var x = 0; x < w; x++) row += (x * 3 + i * 5) % 11 === 4 ? 'o' : '^';
+      rows.push(row);
+    }
+  });
+  rows.push('|||', '|||');
+  var width = 21;
+  document.getElementById('fallback').textContent = rows.map(function (r) {
+    var pad = ' '.repeat((width - r.length) / 2);
+    return pad + r + pad;
+  }).join('\n');
+})();
+</script>
+
+<script src="bear.js"></script>
+<script type="module">
+const fallback = document.getElementById('fallback');
+const slowTimer = setTimeout(showStatic, 5000);
+
+// Without 3D there is no bear, so show the tree and the greeting right away.
+function showStatic() {
+  fallback.hidden = false;
+  document.body.classList.add('static');
+}
+
+function showFallback(error) {
+  clearTimeout(slowTimer);
+  showStatic();
+  for (const id of ['screen', 'tap', 'hint']) document.getElementById(id).hidden = true;
+  console.warn('3D tree unavailable:', error);
+}
+
+try {
+  const THREE = await import('https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js');
+  start(THREE);
+} catch (error) {
+  showFallback(error);
+}
+
+// Everything on screen is made of characters, over one flat night color.
+function start(THREE) {
+  const stage = document.getElementById('stage');
+  const screen = document.getElementById('screen');
+  const ctx = screen.getContext('2d');
+  const FONT = 'Consolas, Menlo, "DejaVu Sans Mono", monospace';
+  const NIGHT = '#02030a';
+
+  // Three.js renders one pixel per character cell; the pixels are then redrawn as characters.
+  const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true });
+  const makeCanvas = options => document.createElement('canvas').getContext('2d', options);
+  const glyphs = makeCanvas();    // the 3D picture as colored characters
+  const scenery = makeCanvas();   // the winter night, typed once per size
+  const greeting = makeCanvas();  // the greeting in big letters made of characters
+  const sampler = makeCanvas({ willReadFrequently: true });
+  const atlas = makeCanvas({ willReadFrequently: true }); // character shapes
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 200);
+  const tree = new THREE.Group();
+  const base = new THREE.Group();
+  scene.add(tree, base);
+
+  function addLights(target) {
+    target.add(new THREE.HemisphereLight(0xcfe0ff, 0x30281c, 1.0));
+    const sun = new THREE.DirectionalLight(0xfff1dc, 2.6);
+    sun.position.set(-5, 5, 4);
+    target.add(sun);
+  }
+  addLights(scene);
+
+  // Repeatable randomness, so everyone gets the same tree.
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+  const matte = color => new THREE.MeshLambertMaterial({ color, flatShading: true });
+  const shiny = color => new THREE.MeshPhongMaterial({ color, shininess: 60, specular: 0x999999 });
+  function add(parent, geometry, material, x = 0, y = 0, z = 0) {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, y, z);
+    parent.add(mesh);
+    return mesh;
+  }
+
+  // Foliage: a solid slim cone covered in thousands of small gold and frosted tufts.
+  const BOTTOM = 0.7, TOP = 5.35;
+  const radiusAt = y => 1.65 * Math.pow(Math.max(0, (TOP - y) / (TOP - BOTTOM)), 0.92);
+  const onTree = (y, angle, out) => {
+    const r = radiusAt(y) + out;
+    return new THREE.Vector3(Math.sin(angle) * r, y, Math.cos(angle) * r);
+  };
+  const heightByArea = () => TOP - (TOP - BOTTOM) * Math.sqrt(random()); // even coverage
+  add(tree, new THREE.ConeGeometry(1.5, 4.5, 40), new THREE.MeshLambertMaterial({ color: 0x7a6e4a, emissive: 0x282010 }), 0, BOTTOM + 2.25, 0);
+
+  const dummy = new THREE.Object3D();
+  function instances(geometry, material, count, place) {
+    const mesh = new THREE.InstancedMesh(geometry, material, count);
+    for (let i = 0; i < count; i++) {
+      dummy.position.set(0, 0, 0);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      const color = place(i, dummy);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+      if (color !== undefined) mesh.setColorAt(i, new THREE.Color(color));
+    }
+    tree.add(mesh);
+    return mesh;
+  }
+
+  // Mostly warm gold, some olive for depth and some white.
+  const tuftColors = [0xd3bc82, 0xbda670, 0xe2d09e, 0x998e64, 0x7c7a58, 0xede4c8, 0xf0f0ea];
+  instances(new THREE.TetrahedronGeometry(1),
+    new THREE.MeshLambertMaterial({ flatShading: true, emissive: 0x2a2412 }), 4200, (i, o) => {
+      const y = heightByArea();
+      const angle = random() * Math.PI * 2;
+      const tier = (y * 2.6) % 1; // soft layers of branches
+      o.position.copy(onTree(y, angle, 0.03 - tier * 0.12 + random() * 0.07));
+      o.rotation.set(0.5 + random() * 0.5, angle, random() * 3, 'YXZ');
+      o.scale.set(0.05, 0.05, 0.1 + random() * 0.06);
+      const color = tuftColors[Math.floor(random() * tuftColors.length)];
+      return random() < 0.11 ? (i % 2 ? 0x3c9a56 : 0x27783f) : color; // a touch of evergreen
+    });
+
+  // Hundreds of tiny lights, mostly warm white.
+  const lightColors = [0xfff0c8, 0xffe2a0, 0xfffaec, 0xfff0c8, 0xffffff];
+  const TOTAL = 600;
+  const spots = [], lights = [];
+  const bulbs = instances(new THREE.OctahedronGeometry(1), new THREE.MeshBasicMaterial(), TOTAL, (i, o) => {
+    const position = onTree(heightByArea(), i * 2.39996, 0.1);
+    o.position.copy(position);
+    spots.push(position);
+    lights.push({ color: new THREE.Color(lightColors[i % lightColors.length]), speed: 1 + random() * 2.5, phase: random() * 6.3 });
+    return lightColors[i % lightColors.length];
+  });
+  function sizeLights(size) {
+    spots.forEach((position, i) => {
+      dummy.position.copy(position);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.setScalar(size);
+      dummy.updateMatrix();
+      bulbs.setMatrixAt(i, dummy.matrix);
+    });
+    bulbs.instanceMatrix.needsUpdate = true;
+    bulbs.computeBoundingSphere();
+  }
+
+  // Small silver and white ornaments.
+  const ball = new THREE.SphereGeometry(1, 20, 14);
+  const metal = (color, emissive = 0) => new THREE.MeshPhongMaterial({ color, emissive, shininess: 90, specular: 0xffffff });
+  const finishes = [metal(0xb8c4da, 0x2a3040), metal(0xe4e8f0, 0x44464e), metal(0x6a7488)];
+  const berry = metal(0xde1f30, 0x5a0a12);
+  for (let i = 0; i < 70; i++) {
+    const y = 0.95 + 3.8 * (1 - Math.sqrt(1 - (i + random()) / 78));
+    const size = 0.08 + random() * 0.04;
+    add(tree, ball, i % 6 === 2 ? berry : finishes[i % finishes.length]).position.copy(onTree(y, i * 2.4 + random(), 0.19));
+    tree.children[tree.children.length - 1].scale.setScalar(size);
+  }
+
+  // A low round platform ringed with large silver balls.
+  add(base, new THREE.CylinderGeometry(1.68, 1.72, 0.16, 48), metal(0x8d95a6, 0x1a1e28), 0, 0.1, 0);
+  for (let i = 0; i < 22; i++) {
+    const angle = i / 22 * Math.PI * 2;
+    const size = [0.27, 0.17, 0.2, 0.14][i % 4];
+    add(base, ball, finishes[(i * 2) % finishes.length],
+      Math.sin(angle) * 1.52, 0.14 + size, Math.cos(angle) * 1.52).scale.setScalar(size);
+  }
+
+  // ---- The bear, the hole it digs and the cross ----
+  const { bear, pit, cross } = window.makeProps(THREE, random);
+  scene.add(bear.root, pit.root, cross);
+  cross.position.set(0, 5.82, 0);
+  const lamp = new THREE.PointLight(0xffdf9a, 0, 6, 1.4); // the light from the hole
+  lamp.position.set(0, 0.45, 0.1);
+  scene.add(lamp);
+
+  // ---- Layout and winter scenery ----
+
+  const ramp = '.,:;-~=+ox*%#&@';
+  let cols = 0, rows = 0, cellW = 0, cellH = 0, W = 0, H = 0, unit = 1, portrait = false;
+  let flakes = [], twinkles = [], dirtFloor = [], skyline = 0;
+  let masks = [], layer = null, layerPixels = null, readback = null;
+  const views = { near: {}, far: {} };
+
+  // A repeatable pseudo-random number for a grid position.
+  const noise = (x, y) => {
+    const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+    return n - Math.floor(n);
+  };
+
+  // A deep winter night, painted out of sight with light and shadow, then typed:
+  // every cell of the result is a character, chosen by its brightness and the edges in it.
+  function paintScenery(horizon) {
+    const bw = Math.round(4.6 * unit), bh = Math.round(6.4 * unit);
+    const across = Math.ceil(W / bw), down = Math.ceil(H / bh);
+    sampler.canvas.width = across;
+    sampler.canvas.height = down;
+    const g = sampler;
+    g.setTransform(1 / bw, 0, 0, 1 / bh, 0, 0);
+
+    let s = 4321;
+    const rand = () => (s = (s * 16807) % 2147483647) / 2147483647;
+    const ground = H - horizon;
+    const shade = (y0, y1, stops) => {
+      const gradient = g.createLinearGradient(0, y0, 0, y1);
+      stops.forEach(([at, color]) => gradient.addColorStop(at, color));
+      return gradient;
+    };
+    const area = (points, fill) => {
+      g.beginPath();
+      points.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+      g.closePath();
+      g.fillStyle = fill;
+      g.fill();
+    };
+    const shine = (x, y, rx, ry, color) => { // a soft round light or shadow
+      g.save();
+      g.translate(x, y);
+      g.scale(rx, ry);
+      const gradient = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+      gradient.addColorStop(0, `rgba(${color})`);
+      gradient.addColorStop(1, `rgba(${color.split(',').slice(0, 3)}, 0)`);
+      g.fillStyle = gradient;
+      g.fillRect(-1, -1, 2, 2);
+      g.restore();
+    };
+
+    g.fillStyle = shade(0, horizon, [[0, '#030715'], [0.55, '#0a1634'], [1, '#2b4a76']]);
+    g.fillRect(0, 0, W, H);
+
+    // Northern lights: two rippling curtains.
+    for (let k = 0; k < 2; k++) {
+      for (let x = 0; x < W; x += bw) {
+        const t = x / W;
+        const foot = horizon * (0.26 + k * 0.17) + Math.sin(t * 6 + k * 2.2) * horizon * 0.07 + Math.sin(t * 17 + k) * horizon * 0.02;
+        const length = horizon * (0.14 + 0.09 * Math.abs(Math.sin(t * 31 + k * 5)));
+        const power = (0.34 - k * 0.1) * (0.35 + 0.65 * Math.abs(Math.sin(t * 9.5 + k * 3)));
+        g.fillStyle = shade(foot - length, foot + length * 0.12, [[0, 'rgba(110, 90, 220, 0)'], [0.55, `rgba(40, 170, 170, ${power * 0.7})`], [0.88, `rgba(90, 255, 170, ${power})`], [1, 'rgba(90, 255, 170, 0)']]);
+        g.fillRect(x, foot - length, bw + 1, length * 1.12);
+      }
+    }
+
+    // Moon.
+    const radius = Math.max(18 * unit, Math.min(W, H) * 0.05);
+    const mx = W * 0.84, my = Math.max(radius * 1.8, H * 0.11);
+    shine(mx, my, radius * 4, radius * 4, '170, 195, 255, 0.34');
+    g.fillStyle = '#f4f3e4';
+    g.beginPath();
+    g.arc(mx, my, radius, 0, Math.PI * 2);
+    g.fill();
+    for (const [dx, dy, r] of [[-0.3, -0.25, 0.27], [0.35, 0.15, 0.2], [-0.1, 0.45, 0.17]]) {
+      shine(mx + dx * radius, my + dy * radius, r * radius * 1.4, r * radius * 1.4, '140, 155, 190, 0.45');
+    }
+
+    // Mountains: sharp peaks, moonlit on one side, snow lying in ragged streaks.
+    function mountains(amp, count, rock, lit, snow, shadowSnow) {
+      const peaks = Array.from({ length: count }, (_, i) => ({
+        x: W * (i + 0.2 + rand() * 0.6) / count, h: amp * (0.55 + rand() * 0.45), w: W / count * (0.9 + rand() * 0.6),
+      }));
+      for (let x = 0; x < W; x += bw) {
+        let top = 0, side = 0;
+        for (const p of peaks) {
+          const h = p.h * (1 - Math.abs(x - p.x) / p.w);
+          if (h > top) { top = h; side = x > p.x ? 1 : -1; }
+        }
+        top += Math.sin(x / bw * 0.9) * amp * 0.018 + rand() * amp * 0.035;
+        const y = horizon - top;
+        g.fillStyle = side > 0 ? lit : rock;
+        g.fillRect(x, y, bw + 1, horizon - y);
+        g.fillStyle = side > 0 ? snow : shadowSnow;
+        g.fillRect(x, y, bw + 1, top * (0.2 + rand() * 0.2));
+        if (rand() > 0.5) g.fillRect(x, y + top * (0.4 + rand() * 0.25), bw + 1, top * rand() * 0.2);
+      }
+      g.fillStyle = shade(horizon - amp * 0.5, horizon, [[0, 'rgba(60, 95, 140, 0)'], [1, 'rgba(60, 95, 140, 0.65)']]); // mist
+      g.fillRect(0, horizon - amp * 0.5, W, amp * 0.5);
+    }
+    mountains(horizon * 0.5, portrait ? 3 : 5, '#16264a', '#33507f', '#b9cdee', '#5d7aac');
+    mountains(horizon * 0.26, portrait ? 4 : 7, '#0f1d3a', '#243d66', '#8fa9d4', '#46628f');
+
+    // A spruce: tiers of drooping branches, each carrying snow.
+    function spruce(x, foot, height, needle, snow) {
+      g.fillStyle = '#160f12';
+      g.fillRect(x - height * 0.025, foot - height * 0.12, height * 0.05, height * 0.12);
+      const tiers = 7;
+      for (let i = tiers - 1; i >= 0; i--) {
+        const top = foot - height + height * 0.84 * i / tiers;
+        const low = top + height * 0.25;
+        const half = height * (0.05 + 0.19 * (i + 1) / tiers);
+        area([[x, top], [x + half, low], [x + half * 0.4, low - height * 0.035], [x, low + height * 0.012], [x - half * 0.45, low - height * 0.03], [x - half, low]], needle);
+        area([[x, top], [x + half * 0.9, low - height * 0.012], [x + half * 0.45, low - height * 0.085], [x + half * 0.1, low - height * 0.06], [x - half * 0.4, low - height * 0.095], [x - half * 0.85, low - height * 0.02]], snow);
+      }
+    }
+    function forest(foot, height, needle, snow, gap) {
+      for (let x = -height * 0.2; x < W + height * 0.2; x += height * gap * (0.6 + rand() * 0.8)) {
+        spruce(x, foot + rand() * height * 0.16, height * (0.65 + rand() * 0.6), needle, snow);
+      }
+    }
+    forest(horizon - ground * 0.015, horizon * 0.075, '#162c4c', '#5c7aaa', 0.3);
+    forest(horizon + ground * 0.035, horizon * 0.12, '#0b1b2e', '#93afd8', 0.55);
+
+    // Snowfield with long drifts casting blue shadows.
+    const start = horizon + ground * 0.07;
+    g.fillStyle = shade(start, H, [[0, '#8ea8d2'], [0.25, '#58739f'], [0.62, '#243a66'], [1, '#0a1330']]);
+    g.beginPath();
+    g.moveTo(0, H);
+    for (let x = 0; x <= W + bw; x += bw * 3) g.lineTo(x, start + Math.sin(x / W * 11) * ground * 0.018);
+    g.lineTo(W + bw, H);
+    g.fill();
+    for (let k = 0; k < 7; k++) {
+      const y = start + ground * (0.07 + k * 0.12), swell = ground * (0.025 + rand() * 0.035), phase = rand() * 6.3;
+      const wave = x => y + Math.sin(x / W * (4 + k % 3 * 2) + phase) * swell;
+      for (const [offset, color, width] of [[0, `rgba(196, 214, 248, ${0.5 - k * 0.055})`, 1.1], [2.1, `rgba(12, 24, 60, ${0.55 - k * 0.04})`, 2.2]]) {
+        g.beginPath();
+        for (let x = 0; x <= W + bw; x += bw * 2) g[x ? 'lineTo' : 'moveTo'](x, wave(x) + offset * bh);
+        g.strokeStyle = color;
+        g.lineWidth = bh * width;
+        g.stroke();
+      }
+    }
+
+    // Warm light around the tree and the cross, and the tree's shadow on the snow.
+    const crown = screenPoint(0, 5.82, 0), middle = screenPoint(0, 2.2, 0), foot = screenPoint(0, 0, 0.6);
+    const tall = foot.y - crown.y;
+    shine(middle.x, middle.y, tall * 0.55, tall * 0.62, '215, 165, 80, 0.22');
+    shine(crown.x, crown.y, tall * 0.28, tall * 0.28, '255, 220, 140, 0.42');
+    shine(foot.x, foot.y, tall * 0.7, tall * 0.2, '255, 200, 120, 0.4');
+    shine(foot.x, foot.y, tall * 0.34, tall * 0.07, '4, 10, 30, 0.8');
+
+    // The bear's shadow, and its footprints trailing off to the right.
+    const seat = watching();
+    const under = screenPoint(seat.x, 0, seat.z + 0.25);
+    shine(under.x, under.y - tall * 0.14, tall * 0.2 * seat.size / 1.2, tall * 0.2 * seat.size / 1.2, '4, 10, 32, 0.75');
+    shine(under.x, under.y, tall * 0.19 * seat.size / 1.2, tall * 0.065, '4, 10, 30, 0.95');
+    for (let i = 1; i <= 14; i++) {
+      const p = screenPoint(seat.x + i * 0.36, 0, seat.z - i * 0.1 + (i % 2) * 0.28);
+      shine(p.x, p.y, bw * 2.2, bh * 0.8, '6, 14, 42, 0.8');
+    }
+
+    // A log cabin with lit windows and chimney smoke, where there is room.
+    if (W > H * 1.15) {
+      const w = Math.min(W * 0.13, H * 0.22), h = w * 0.52, x = W * 0.115, y = horizon + ground * 0.17;
+      shine(x + w * 0.5, y + h * 0.1, w * 0.9, h * 0.45, '255, 175, 70, 0.5');
+      g.fillStyle = '#33201a';
+      g.fillRect(x, y - h, w, h);
+      g.fillStyle = '#5a3a28';
+      for (let i = 0; i < 5; i++) g.fillRect(x, y - h + i * h * 0.2, w, h * 0.08);
+      g.fillStyle = '#2a1a18';
+      g.fillRect(x + w * 0.7, y - h * 1.75, w * 0.1, h * 0.6);
+      area([[x - w * 0.12, y - h * 0.9], [x + w * 0.5, y - h * 1.65], [x + w * 1.12, y - h * 0.9]], '#d9e6ff');
+      area([[x - w * 0.02, y - h * 0.94], [x + w * 0.5, y - h * 1.38], [x + w * 1.02, y - h * 0.94]], '#4b2f26');
+      for (const wx of [0.13, 0.62]) {
+        shine(x + w * (wx + 0.12), y - h * 0.48, w * 0.3, h * 0.55, '255, 190, 80, 0.55');
+        g.fillStyle = '#ffd064';
+        g.fillRect(x + w * wx, y - h * 0.68, w * 0.24, h * 0.4);
+        g.fillStyle = '#5a3a28';
+        g.fillRect(x + w * (wx + 0.105), y - h * 0.68, w * 0.03, h * 0.4);
+      }
+      for (let i = 0; i < 6; i++) shine(x + w * (0.75 + i * 0.07 + i * i * 0.012), y - h * (1.9 + i * 0.35), w * (0.07 + i * 0.025), h * (0.18 + i * 0.05), `170, 185, 215, ${0.55 - i * 0.07}`);
+    }
+
+    // Tall spruces framing the view.
+    const edges = portrait ? [[0.0, 0.3], [1.0, 0.25]] : [[0.015, 0.46], [0.075, 0.3], [0.925, 0.34], [0.99, 0.5]];
+    for (const [x, height] of edges) {
+      const at = horizon + ground * (0.2 + height * 0.2);
+      shine(W * x, at, H * height * 0.28, bh * 2, '5, 12, 34, 0.8');
+      spruce(W * x, at, H * height, '#0a1a28', '#b4cbee');
+    }
+
+    // Type it.
+    const { data } = g.getImageData(0, 0, across, down);
+    const light = new Float32Array(across * down);
+    for (let i = 0; i < light.length; i++) light[i] = (0.3 * data[i * 4] + 0.59 * data[i * 4 + 1] + 0.11 * data[i * 4 + 2]) / 255;
+    const t = scenery;
+    t.clearRect(0, 0, W, H);
+    t.font = `bold ${bh * 1.15}px ${FONT}`;
+    t.textAlign = 'center';
+    t.textBaseline = 'middle';
+    const stars = [];
+    const marks = '..,::;-~=+*ox%#&@';
+    for (let r = 0; r < down; r++) {
+      for (let c = 0; c < across; c++) {
+        const i = r * across + c, lum = light[i], roll = noise(c, r);
+        const red = data[i * 4], green = data[i * 4 + 1], blue = data[i * 4 + 2];
+        const gx = light[i + (c < across - 1 ? 1 : 0)] - light[i - (c ? 1 : 0)];
+        const gy = light[i + (r < down - 1 ? across : 0)] - light[i - (r ? across : 0)];
+        let ch = marks[clamp(Math.floor(lum * 19 + (roll - 0.5) * 3), 0, marks.length - 1)];
+        if (Math.abs(gx) + Math.abs(gy) > 0.2) { // an edge: follow its direction
+          ch = Math.abs(gx) > Math.abs(gy) * 2 ? '|' : Math.abs(gy) > Math.abs(gx) * 2 ? '_' : gx * gy > 0 ? '/' : '\\';
+        }
+        t.fillStyle = `rgb(${red * 0.55 | 0}, ${green * 0.55 | 0}, ${blue * 0.55 | 0})`;
+        t.fillRect(c * bw, r * bh, bw, bh);
+        t.fillStyle = `rgb(${Math.min(255, red * 1.25 + 14) | 0}, ${Math.min(255, green * 1.25 + 14) | 0}, ${Math.min(255, blue * 1.25 + 18) | 0})`;
+        if (r * bh < horizon * 0.8 && lum < 0.16 && roll > 0.986) {
+          ch = roll > 0.995 ? '+' : '.';
+          t.fillStyle = '#cdd9ff';
+          if (roll > 0.997) stars.push({ x: (c + 0.5) * bw, y: (r + 0.5) * bh, phase: roll * 900 });
+        } else if (lum < 0.1 && roll > 0.4) continue; // let the dark sky breathe
+        t.fillText(ch, (c + 0.5) * bw, (r + 0.5) * bh);
+      }
+    }
+    return stars;
+  }
+
+  // The greeting: written small on a hidden canvas, then each dot of it typed as a character.
+  function paintGreeting() {
+    const g = greeting;
+    g.clearRect(0, 0, W, H);
+    const detailed = [...document.getElementById('msg').textContent + document.getElementById('from').textContent].some(c => c.charCodeAt(0) > 127);
+    const tw = Math.round((detailed ? 2.6 : 3.2) * unit), th = Math.round((detailed ? 3.4 : 4.4) * unit);
+    const space = W * 0.92;
+    const msg = document.getElementById('msg').textContent;
+    const from = document.getElementById('from').textContent;
+
+    function wrap(text, size) {
+      g.font = `bold ${size}px ${FONT}`;
+      const lines = [''];
+      for (const word of text.split(/\s+/)) {
+        const joined = lines[lines.length - 1] ? `${lines[lines.length - 1]} ${word}` : word;
+        if (g.measureText(joined).width <= space || !lines[lines.length - 1]) lines[lines.length - 1] = joined;
+        else lines.push(word);
+      }
+      return lines.every(line => g.measureText(line).width <= space) ? lines : null;
+    }
+
+    function big(text, lines, size, y, colors) {
+      sampler.canvas.width = Math.ceil(W / tw);
+      sampler.canvas.height = Math.ceil(size * 1.15 * lines.length / th) + 2;
+      sampler.setTransform(1 / tw, 0, 0, 1 / th, 0, 0);
+      sampler.font = `bold ${size}px ${FONT}`;
+      sampler.textAlign = 'center';
+      sampler.textBaseline = 'top';
+      sampler.fillStyle = '#fff';
+      lines.forEach((line, i) => sampler.fillText(line, W / 2, th + i * size * 1.15));
+      const { data, width } = sampler.getImageData(0, 0, sampler.canvas.width, sampler.canvas.height);
+      g.font = `bold ${th * 1.35}px ${FONT}`;
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i] < 110) continue;
+        const c = (i >> 2) % width, r = Math.floor((i >> 2) / width);
+        g.globalCompositeOperation = 'destination-over'; // a dark edge behind each letter
+        g.fillStyle = 'rgba(3, 6, 18, 0.7)';
+        g.fillRect((c - 0.6) * tw, y + (r - 0.4) * th, tw * 2.4, th * 2);
+        g.globalCompositeOperation = 'source-over';
+        g.fillStyle = colors[noise(c, r) > 0.8 ? 1 : 0];
+        g.fillText('#@%&'[Math.floor(noise(r, c) * 4)], (c + 0.5) * tw, y + (r + 0.5) * th);
+      }
+    }
+
+    // Shows the text in big letters if it fits in the space, otherwise as small type.
+    function write(text, y, room, most, least, colors) {
+      if (!text) return y;
+      for (let size = most; size >= least; size -= 2 * unit) {
+        const lines = wrap(text, size);
+        if (lines && lines.length * size * 1.15 <= room) {
+          big(text, lines, size, y, colors);
+          return y + lines.length * size * 1.15 + th * 2;
+        }
+      }
+      const size = 15 * unit;
+      const lines = wrap(text, size) || [text];
+      g.font = `bold ${size}px ${FONT}`;
+      g.textAlign = 'center';
+      g.textBaseline = 'top';
+      g.fillStyle = colors[0];
+      lines.forEach((line, i) => g.fillText(line, W / 2, y + i * size * 1.3, space));
+      return y + lines.length * size * 1.3 + th * 2;
+    }
+
+    const band = H * bandShare();
+    let y = H - band;
+    y = write(msg, y, band * 0.7, Math.round(Math.min(Math.max(H * 0.085, 40 * unit), 72 * unit)), (detailed ? 38 : 32) * unit, ['#ffd45c', '#fff0b8']);
+    write(from, y, Math.max(0, H - y), Math.round(Math.min(H * 0.045, 36 * unit)), 26 * unit, ['#e8ecf6', '#ffffff']);
+  }
+
+  // Where the bear sits to watch the tree.
+  const watching = () => (portrait ? { x: 1.5, z: 3.7, turn: -0.65, size: 1.05 } : { x: 3.0, z: 1.8, turn: -0.85, size: 1.65 });
+
+  const bandShare = () => (portrait ? 0.22 : 0.24); // bottom part kept for the greeting
+
+  function resize() {
+    const width = stage.clientWidth, height = stage.clientHeight;
+    if (!width || !height) { W = H = 0; return; }
+
+    unit = Math.min(window.devicePixelRatio || 1, 2);
+    W = screen.width = Math.round(width * unit);
+    H = screen.height = Math.round(height * unit);
+    for (const g of [scenery, greeting]) { g.canvas.width = W; g.canvas.height = H; }
+
+    cellH = Math.round(Math.min(6, Math.max(4.5, Math.min(width, height) / 160)) * unit);
+    cellW = Math.max(3, Math.round(cellH * 0.62));
+    cols = Math.ceil(W / cellW);
+    rows = Math.ceil(H / cellH);
+    renderer.setSize(cols, rows, false);
+    readback = new Uint8Array(cols * rows * 4);
+
+    atlas.canvas.width = cellW * ramp.length;
+    atlas.canvas.height = cellH;
+    atlas.font = `bold ${cellH * 1.2}px ${FONT}`;
+    atlas.textAlign = 'center';
+    atlas.textBaseline = 'middle';
+    atlas.fillStyle = '#fff';
+    masks = [...ramp].map((ch, i) => {
+      atlas.clearRect(0, 0, atlas.canvas.width, cellH);
+      atlas.fillText(ch, (i + 0.5) * cellW, cellH / 2);
+      // How strongly each pixel belongs to the character, in 8 steps.
+      return atlas.getImageData(i * cellW, 0, cellW, cellH).data.filter((_, k) => k % 4 === 3).map(a => Math.round(a * 7 / 255));
+    });
+    glyphs.canvas.width = cols * cellW;
+    glyphs.canvas.height = rows * cellH;
+    layer = glyphs.createImageData(cols * cellW, rows * cellH);
+    layerPixels = new Uint32Array(layer.data.buffer);
+
+    // Two camera views: close to the bear, and far enough back for the whole tree.
+    camera.aspect = (cols * cellW) / (rows * cellH);
+    camera.updateProjectionMatrix();
+    portrait = camera.aspect < 0.85;
+    const tan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+    const near = Math.max(2.1 / tan, (portrait ? 1.55 : 2.2) / (tan * camera.aspect));
+    views.near = { distance: near, aim: new THREE.Vector3(0.35, 0.95, 0), lift: near * 0.2 };
+    const far = Math.max(7 / (1 - bandShare()) / (2 * tan), (portrait ? 2.35 : 2.1) / (tan * camera.aspect)) + 1.2;
+    views.far = { distance: far, aim: new THREE.Vector3(0, 6.75 - (far - 1.2) * tan, 0), lift: 1.45 };
+    views.halfWidth = near * tan * camera.aspect;
+
+    // A bulb always covers at least one cell.
+    sizeLights(Math.max(0.028, (2 * far * tan) / rows * 0.72));
+
+    look(1);
+    skyline = Math.round(screenPoint(0, 0, -2).y - H * 0.05);
+    twinkles = paintScenery(skyline);
+    paintGreeting();
+
+    placeTap();
+
+    // The bare plain before the tree: a few characters lying on the ground.
+    dirtFloor = [];
+    for (let i = 0; i < 520; i++) {
+      const x = (noise(i, 1) - 0.5) * 11, z = (noise(i, 2) - 0.5) * 7;
+      const fade = 1 - Math.hypot((x - 0.4) / 5.5, z / 3.5);
+      if (fade > 0) dirtFloor.push({ x, z, fade, ch: '.._,.'[i % 5] });
+    }
+
+    // Each flake shape is typed once and then copied, so thousands stay cheap.
+    const flake = (ch, size, color) => {
+      const g = makeCanvas();
+      g.canvas.width = g.canvas.height = Math.ceil(size * unit * 1.2);
+      g.font = `bold ${size * unit}px ${FONT}`;
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillStyle = color;
+      g.fillText(ch, g.canvas.width / 2, g.canvas.height / 2);
+      return g.canvas;
+    };
+    const small = [flake('.', 13, 'rgba(190, 208, 250, 0.75)'), flake('+', 8, 'rgba(190, 208, 250, 0.7)')];
+    const medium = [flake('*', 13, 'rgba(225, 236, 255, 0.9)'), flake('+', 12, 'rgba(225, 236, 255, 0.85)'), flake('o', 8, 'rgba(235, 242, 255, 0.85)')];
+    const large = [flake('*', 22, 'rgba(255, 255, 255, 0.95)'), flake('*', 28, 'rgba(255, 255, 255, 0.8)'), flake('@', 12, 'rgba(255, 255, 255, 0.85)')];
+    flakes = Array.from({ length: Math.round(width * height / 640) }, (_, i) => {
+      const depth = i % 20 === 0 ? 2 : i % 5 < 2 ? 1 : 0;
+      const shapes = [small, medium, large][depth];
+      return {
+        near: depth === 2 || (depth === 1 && i % 10 === 1),
+        image: shapes[Math.floor(Math.random() * shapes.length)],
+        x: Math.random() * W,
+        y: Math.random() * H,
+        speed: [34, 62, 105][depth] * (0.75 + Math.random() * 0.5),
+        sway: [6, 12, 20][depth],
+        phase: Math.random() * 6.3,
+        rank: Math.random(),   // flakes ranked above the current density are not drawn
+      };
+    });
+  }
+
+  // The tap target and the hint follow the sitting bear (in page pixels).
+  function placeTap() {
+    const after = phase === 'done';
+    look(after ? 1 : 0);
+    const at = after ? watching() : { x: SEAT, z: 0, size: 1 };
+    const head = screenPoint(at.x, 1.75 * at.size, at.z), feet = screenPoint(at.x, 0, at.z);
+    const tall = Math.max(48 * unit, feet.y - head.y) / unit;
+    const target = document.getElementById('tap').style;
+    target.left = `${head.x / unit - tall * 0.55}px`;
+    target.top = `${head.y / unit}px`;
+    target.width = `${tall * 1.1}px`;
+    target.height = `${tall * 1.05}px`;
+    if (!after) document.getElementById('hint').style.top = `${Math.min(stage.clientHeight - 36, feet.y / unit + 28)}px`;
+  }
+
+  // ---- Animation ----
+
+  const tapButton = document.getElementById('tap');
+  const hint = document.getElementById('hint');
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const WALK = 5.0, SIT = 1.1, DRINK = 5.8, DIG = 3.4, GLOW = 2.6, GROW = 5.0; // seconds
+  const SEAT = 0.62; // where the bear sits down, just right of the digging spot
+  let phase = 'walk', since = 0, specks = [];
+  let sip = -1, swallow = 0, landed = false, vanished = false; // the cola by the tree (sip -1: not drinking)
+
+  function setPhase(next) {
+    phase = next;
+    since = 0;
+    hint.hidden = next !== 'wait';
+    tapButton.hidden = !(next === 'wait' || (next === 'done' && !still.matches));
+    if (W && !tapButton.hidden) placeTap();
+    sip = -1;
+    document.body.classList.toggle('intro', next !== 'done');
+    screen.setAttribute('aria-label', next === 'grow' || next === 'done'
+      ? 'A Christmas tree in text characters with a cross on top, and a baby polar bear looking up at it in a snowy winter night'
+      : 'A baby polar bear drawn in text characters in the dark');
+    if (still.matches) draw(0, 0);
+  }
+
+  const clamp = THREE.MathUtils.clamp;
+  const ease = t => t * t * (3 - 2 * t);
+  const between = (t, from, to) => clamp((t - from) / (to - from), 0, 1);
+  const mix = THREE.MathUtils.lerp;
+  const point = new THREE.Vector3();
+  function screenPoint(x, y, z) {
+    point.set(x, y, z).project(camera);
+    return { x: (point.x + 1) / 2 * cols * cellW, y: (1 - point.y) / 2 * rows * cellH };
+  }
+
+  const eye = new THREE.Vector3(), aim = new THREE.Vector3();
+  function look(pull) { // 0: close to the bear, 1: the whole tree
+    const { near, far } = views;
+    aim.lerpVectors(near.aim, far.aim, pull);
+    eye.set(aim.x, aim.y + mix(near.lift, far.lift, pull), mix(near.distance, far.distance, pull));
+    camera.position.copy(eye);
+    camera.lookAt(aim);
+    camera.updateMatrixWorld();
+  }
+
+  // Turns the rendered picture (one pixel per cell, bottom row first) into characters.
+  const levels = new Uint32Array(8);
+  function typeScene() {
+    renderer.render(scene, camera);
+    const gl = renderer.getContext();
+    gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, readback);
+    layerPixels.fill(0);
+    const stride = cols * cellW;
+    let known = -1;
+    for (let row = 0; row < rows; row++) {
+      let i = (rows - 1 - row) * cols * 4;
+      for (let col = 0; col < cols; col++, i += 4) {
+        if (readback[i + 3] < 128) continue;
+        const r = readback[i], g = readback[i + 1], b = readback[i + 2];
+        const brightness = (0.3 * r + 0.59 * g + 0.11 * b) / 255;
+        // Only the unlit bulbs, the cross and the light reach full brightness.
+        const index = Math.max(r, g, b) >= 250 ? ramp.length - 1
+          : Math.min(ramp.length - 1, Math.floor(brightness * 1.5 * ramp.length));
+        const key = r << 16 | g << 8 | b;
+        if (key !== known) { // flat areas repeat a color, so mix its shades once
+          known = key;
+          const lr = Math.min(255, r * 1.18), lg = Math.min(255, g * 1.18), lb = Math.min(255, b * 1.18);
+          const dr = r * 0.46 + 2, dg = g * 0.46 + 3, db = b * 0.46 + 6;
+          for (let m = 0; m < 8; m++) { // byte order is red, green, blue, alpha
+            levels[m] = 0xff000000 | (db + (lb - db) * m / 7) << 16 | (dg + (lg - dg) * m / 7) << 8 | (dr + (lr - dr) * m / 7);
+          }
+        }
+        const mask = masks[index];
+        for (let y = 0, k = 0; y < cellH; y++) {
+          let at = (row * cellH + y) * stride + col * cellW;
+          for (let x = 0; x < cellW; x++, k++, at++) layerPixels[at] = levels[mask[k]];
+        }
+      }
+    }
+    glyphs.putImageData(layer, 0, 0);
+    ctx.drawImage(glyphs.canvas, 0, 0);
+  }
+
+  const type = (size, color) => {
+    ctx.font = `bold ${size}px ${FONT}`;
+    ctx.fillStyle = color;
+  };
+
+  // Light made of characters: dense and bright in the middle, scattered at the edge.
+  function aura(x, y, radius, strength, color = '255, 222, 140', time = 0) {
+    if (strength <= 0 || radius <= 0) return;
+    const step = 9 * unit, high = 11 * unit;
+    ctx.font = `bold ${10 * unit}px ${FONT}`;
+    const shimmer = Math.floor(time * 6);
+    for (let r = -Math.floor(radius / high); r <= radius / high; r++) {
+      for (let c = -Math.floor(radius / step); c <= radius / step; c++) {
+        const f = (1 - Math.hypot(c * step, r * high) / radius) * strength;
+        if (f < 0.06 || noise(c + shimmer * 0.37, r) > f * 1.5) continue;
+        ctx.fillStyle = `rgba(${color}, ${Math.min(1, f * 1.4)})`;
+        ctx.fillText('.:-+*#@'[Math.min(6, Math.floor(f * 8))], x + c * step, y + r * high);
+      }
+    }
+  }
+
+  // Flying bits: snow dust, earth and sparks.
+  // A ragged lump of snow of the given radius: small dots packed together, [x, y, glyph].
+  function snowball(radius) {
+    const bits = [];
+    for (let y = -radius; y <= radius; y += 2.6) {
+      for (let x = -radius; x <= radius; x += 2.8) {
+        const far = Math.hypot(x, y) / radius + (Math.random() - 0.5) * 0.5;
+        if (far < 1) bits.push([x + Math.random() - 0.5, y + Math.random() - 0.5, far < 0.6 ? ':' : '.']);
+      }
+    }
+    return bits;
+  }
+  function throwSpecks(x, y, count, speed, color, glyphsUsed, gravity, spread = Math.PI * 2, heading = 0) {
+    for (let i = 0; i < count; i++) {
+      const angle = heading + (Math.random() - 0.5) * spread;
+      const v = speed * (0.4 + Math.random() * 0.8) * unit;
+      specks.push({ x, y, vx: Math.cos(angle) * v, vy: Math.sin(angle) * v, gravity: gravity * unit, color, ch: glyphsUsed[i % glyphsUsed.length], life: 1 });
+    }
+  }
+  // One scrape of a digging paw. As with a dog, the snow goes back under the belly and
+  // out behind, so these fly in the scene itself and come to rest on the ground there.
+  const BACK = { x: 0.85, z: -0.52 };   // behind the digging bear
+  function scrape(side) {
+    for (let i = 0; i < 22; i++) {
+      const speed = 2.2 + Math.random() * 1.9, wide = (Math.random() - 0.5) * 0.7;
+      const lump = i < 7;
+      specks.push({
+        at: { x: 0.28 + side * 0.1 + Math.random() * 0.1, y: 0.08, z: 0.22 + side * 0.18 },
+        v: { x: BACK.x * speed - BACK.z * wide, y: 2.0 + Math.random() * 1.8, z: BACK.z * speed + BACK.x * wide },
+        color: lump ? '255, 255, 255' : '206, 224, 255', ch: ".':,"[i % 4], life: 1.15,
+        bits: lump ? snowball(4 + Math.random() * 3.5) : null,
+      });
+    }
+  }
+  function drawSpecks(delta) {
+    specks = specks.filter(s => (s.life -= delta * 1.1) > 0);
+    ctx.lineWidth = 2.5 * unit;
+    ctx.strokeStyle = 'rgba(4, 8, 26, 0.7)';
+    for (const s of specks) {
+      if (s.at) { // thrown snow: falls and stays where it lands
+        s.v.y -= 7 * delta;
+        s.at.x += s.v.x * delta;
+        s.at.y += s.v.y * delta;
+        s.at.z += s.v.z * delta;
+        if (s.at.y < 0.03) { s.at.y = 0.03; s.v.x = s.v.y = s.v.z = 0; }
+        Object.assign(s, screenPoint(s.at.x, s.at.y, s.at.z));
+      } else {
+        s.vy += s.gravity * delta;
+        s.x += s.vx * delta;
+        s.y += s.vy * delta;
+      }
+      const alpha = Math.min(1, s.life * (s.bits ? 2.5 : 1.5));
+      ctx.fillStyle = `rgba(${s.color}, ${alpha})`;
+      if (!s.bits) {
+        ctx.font = `bold ${13 * unit}px ${FONT}`;
+        ctx.fillText(s.ch, s.x, s.y);
+        continue;
+      }
+      ctx.font = `bold ${10 * unit}px ${FONT}`;
+      ctx.globalAlpha = alpha; // a dark edge, so the lump stands out against the white fur
+      for (const [x, y, ch] of s.bits) ctx.strokeText(ch, s.x + x * unit, s.y + y * unit);
+      ctx.globalAlpha = 1;
+      for (const [x, y, ch] of s.bits) ctx.fillText(ch, s.x + x * unit, s.y + y * unit);
+    }
+  }
+
+  function snow(near, time, delta, alpha, density) {
+    if (alpha <= 0) return;
+    ctx.globalAlpha = alpha;
+    const wind = (1 + Math.sin(time * 0.4)) * unit * delta;
+    for (const flake of flakes) {
+      if (flake.near !== near || flake.rank > density) continue;
+      flake.y = (flake.y + flake.speed * unit * delta) % H;
+      flake.x = (flake.x - flake.sway * wind + W) % W;
+      ctx.drawImage(flake.image, flake.x + Math.sin(time * 1.3 + flake.phase) * flake.sway * unit, flake.y - flake.image.height);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---- The bear's part ----
+
+  // Paw prints pressed into the snow, left and right in turn, appearing as the bear
+  // passes. Each is a sunken pad and toes with snow pushed up around the edge,
+  // laid out once in ground coordinates (the bear walks towards -x). The walking
+  // paws are set down on these very spots, so paw and print always match.
+  const STRIDE = 0.8;        // ground covered between two steps of the same paw
+  const PLANTED = 0.5;       // how much of that the paw stays down
+  const FIRST_PRINT = 0.02;  // x of print 0; the rest follow half a stride apart
+  const prints = [];
+  const printAt = i => prints[i] || (prints[i] = pressPrint(i));
+  function pressPrint(i) {
+    const side = i % 2 ? 1 : -1;
+    const x = FIRST_PRINT + i * STRIDE / 2 + (noise(i, 21) - 0.5) * 0.06;
+    const z = 0.04 + side * 0.26 + (noise(i, 22) - 0.5) * 0.04;
+    const turn = side * 0.12 + (noise(i, 23) - 0.5) * 0.24;  // no two steps land quite alike
+    const toes = [[-0.075, -0.115], [-0.115, -0.042], [-0.115, 0.042], [-0.075, 0.115]];
+    const cells = [];
+    for (let r = -7; r <= 7; r++) {
+      for (let c = -10; c <= 9; c++) {
+        const dx = c * 0.021, dz = r * 0.027;
+        const u = dx + dz * turn * 0.5, v = dz - dx * turn;
+        const grain = noise(c + i * 31, r - i * 17);
+        const pad = Math.hypot((u - 0.045) / 0.07, v / 0.1);
+        let toe = 9;
+        for (const [tu, tv] of toes) toe = Math.min(toe, Math.hypot((u - tu) / 0.027, (v - tv) / 0.032));
+        const edge = Math.min(pad, toe) + (grain - 0.5) * 0.18;
+        let ch, color, strength;
+        if (edge < 1) {                       // the floor of the hollow, darkest under its far wall
+          const lit = v > 0.015;
+          ch = lit ? ':;='[Math.floor(grain * 3)] : ';:%'[Math.floor(grain * 3)];
+          color = lit ? '112, 138, 204' : '66, 86, 148';
+          strength = 0.95;
+        } else if (edge < 1.38) {              // pushed-up snow, catching light on the near side
+          if (v > 0.025) { ch = '_=-'[Math.floor(grain * 3)]; color = '214, 228, 255'; strength = 0.9; }
+          else { ch = ".'`"[Math.floor(grain * 3)]; color = '160, 180, 228'; strength = 0.55; }
+        } else if (edge < 2.2 && grain > 0.88) { ch = '.'; color = '180, 196, 236'; strength = 0.4; } // crumbs
+        else continue;
+        cells.push({ x: x + dx, z: z + dz * 1.9, ch, color, strength });  // deepened so the toes stay readable
+      }
+    }
+    return { x, z, cells };
+  }
+
+  function pawPrints(alpha) {
+    if (alpha <= 0) return;
+    // a print appears the moment a front paw comes down on it
+    const reached = (phase === 'walk' ? bear.root.position.x : SEAT) - 0.37 - PLANTED / 2;
+    ctx.font = `bold ${8 * unit}px ${FONT}`;
+    for (let i = 0; FIRST_PRINT + i * STRIDE / 2 < views.halfWidth + 1; i++) {
+      const print = printAt(i);
+      if (print.x < reached) continue;
+      const age = Math.max(0.65, 1 - (print.x - SEAT) * 0.08);  // snow slowly fills the older ones
+      for (const cell of print.cells) {
+        const at = screenPoint(cell.x, 0, cell.z);
+        ctx.fillStyle = `rgba(${cell.color}, ${cell.strength * age * alpha})`;
+        ctx.fillText(cell.ch, at.x, at.y);
+      }
+    }
+  }
+
+  const FACING_LEFT = -Math.PI / 2;
+  let dustThrown = false, lastStroke = -1;
+
+  // A sitting bear: breathing, blinking and now and then tilting its head.
+  function idle(time) {
+    const breath = Math.sin(time * 2.2) * 0.018;
+    bear.parts.torso.position.y += breath * 0.5;
+    bear.parts.head.position.y += breath;
+    bear.parts.head.rotation.z = Math.sin(time * 0.9) > 0.55 ? Math.sin((Math.sin(time * 0.9) - 0.55) * 3.4) * 0.2 : 0;
+    bear.blink(time % 3.4 > 3.27);
+  }
+
+  // Walking: each paw stays where it was put while the body passes over it, then
+  // lifts and swings forward to the next print on its side.
+  //          limb, side (0 far, 1 near), where it rests along the bear, sole height
+  const PAWS = [['armL', 0, -0.37, -0.505], ['armR', 1, -0.37, -0.505], ['legL', 0, 0.24, -0.495], ['legR', 1, 0.24, -0.495]];
+  const goal = new THREE.Vector3(), sole = new THREE.Vector3();
+  function walkOn() {
+    const p = bear.parts, here = bear.root.position.x;
+    const sway = here / STRIDE * Math.PI * 2;
+    bear.body.position.y = Math.abs(Math.sin(sway)) * 0.03;
+    bear.body.rotation.z = Math.sin(sway) * 0.05; // the waddle
+    p.head.rotation.z = -Math.sin(sway) * 0.08;
+    bear.root.updateMatrixWorld(true);
+    for (const [name, side, rest, down] of PAWS) {
+      const origin = FIRST_PRINT + side * STRIDE / 2;
+      const k = Math.ceil((here + rest - PLANTED / 2 - origin) / STRIDE);
+      const past = origin + k * STRIDE - (here + rest); // how far the paw trails behind its rest
+      const swing = between(past, PLANTED / 2, STRIDE - PLANTED / 2);
+      const from = printAt(side + 2 * k), to = printAt(side + 2 * k - 2);
+      goal.set(mix(from.x, to.x, ease(swing)), 0.04 + Math.sin(swing * Math.PI) * 0.15, mix(from.z, to.z, ease(swing)));
+      const limb = p[name];
+      bear.body.worldToLocal(goal).sub(limb.position);
+      const stretch = Math.sqrt(Math.max(0.01, goal.lengthSq() - 0.075 * 0.075)) / -down;
+      limb.scale.set(1, stretch, 1);
+      limb.quaternion.setFromUnitVectors(sole.set(0, down * stretch, 0.075).normalize(), goal.normalize());
+    }
+  }
+
+  // By the tree: the bear slips a bottle out from behind its back, drinks, and flings it
+  // over its shoulder. `t` counts from 0 to DRINK.
+  const FLING = 3.7, FLIGHT = 0.84; // when the bottle leaves the paw, and how long it flies
+  const bottleSpot = () => { // where the middle of the lying bottle shows on screen
+    const at = bear.root.localToWorld(bear.bottle.position.clone().add(new THREE.Vector3(0.36, 0, 0)));
+    return screenPoint(at.x, at.y, at.z);
+  };
+  function drink(t, delta) {
+    const p = bear.parts, bottle = bear.bottle;
+    const reach = ease(between(t, 0, 0.4)) * (1 - ease(between(t, 0.45, 1.0)));  // paw behind the back
+    const bring = ease(between(t, 0.45, 1.05));
+    const hold = bring * (1 - ease(between(t, 3.35, 3.55)));
+    const tip = ease(between(t, 1.05, 1.5)) * (1 - ease(between(t, 2.85, 3.2)));
+    const swing = ease(between(t, 3.4, FLING)) * (1 - ease(between(t, FLING + 0.25, FLING + 0.7)));
+    const gulp = tip === 1 ? Math.abs(Math.sin(t * 11)) : 0;
+    bottle.scale.setScalar(1.25);
+    bear.fill(1 - between(t, 1.5, 2.85)); // the cola goes down as it is gulped
+
+    for (const [arm, side] of [[p.armL, 1], [p.armR, -1]]) {
+      arm.rotation.x = mix(arm.rotation.x, mix(-1.45, -2.2, tip), hold);
+      arm.rotation.z = mix(arm.rotation.z, side * mix(0.5, 0.3, tip), hold);
+    }
+    p.armR.rotation.x = mix(p.armR.rotation.x, 1.15, reach);
+    p.armR.rotation.z = mix(p.armR.rotation.z, 0.35, reach);
+    p.armR.rotation.x = mix(p.armR.rotation.x, -3.5, swing); // up and over
+    p.head.rotation.x = mix(p.head.rotation.x, -0.32, tip) - gulp * 0.05;
+    p.head.rotation.y = 0.5 * reach;                          // a sly glance back
+    p.head.rotation.z *= 1 - hold;
+    p.head.position.y += gulp * 0.02;
+    p.torso.rotation.z += 0.14 * reach - 0.1 * swing;
+
+    if (t < FLING) {
+      // from behind the back, round the side, to the paws, then up to the mouth
+      const side = Math.sin(bring * Math.PI);
+      bottle.visible = t > 0.35;
+      bottle.position.set(
+        mix(0.45, 0, bring) + side * 0.3,
+        mix(0.55, mix(1.04, 1.18, tip), bring),
+        mix(-0.55, mix(0.74, 0.78, tip), bring));
+      bottle.rotation.set(-2.05 * tip, 0, -0.8 * (1 - bring));
+      if (swing > 0) { // swept up with the throwing arm
+        bottle.position.set(mix(0, 0.4, swing), mix(1.04, 1.7, swing), mix(0.74, 0.1, swing));
+        bottle.rotation.set(-2.4 * swing, 0, -0.6 * swing);
+      }
+    } else { // the empty bottle tumbles away, lands, blinks and bursts into sparkles
+      const reachOut = portrait ? 0.45 : 1;
+      const f = Math.min(t - FLING, FLIGHT);
+      const y = 1.7 + 1.5 * f - 4.2 * f * f;
+      const down = t - FLING - FLIGHT; // seconds since it landed
+      bottle.position.set(0.4 + 0.45 * f * reachOut, Math.max(0.14, y), 0.1 - 1.05 * f * reachOut);
+      bottle.rotation.set(down < 0 ? -2.4 - f * 13 : 0, 0, down < 0 ? -0.6 - f * 5 : Math.PI / 2);
+      bottle.visible = down < 0.4 || (down < 0.9 && Math.sin(down * 40) > 0);
+      if (down > 0 && !landed) {
+        landed = true;
+        const puff = bottleSpot();
+        throwSpecks(puff.x, puff.y, 14, 70, '232, 241, 255', "*.'", 190, 2.2, -Math.PI / 2);
+      }
+      if (down > 0.9 && !vanished) {
+        vanished = true;
+        const spot = bottleSpot();
+        throwSpecks(spot.x, spot.y, 34, 130, '255, 236, 170', '*+*.', 20);
+      }
+    }
+    bear.blink(t > 1.5 && t < 3.35); // eyes shut with delight
+
+    if (tip === 1) {
+      swallow += delta;
+      if (swallow > 0.2) {
+        swallow = 0;
+        const at = bear.root.localToWorld(new THREE.Vector3(0, 1.4, 0.9));
+        const bubble = screenPoint(at.x, at.y, at.z);
+        throwSpecks(bubble.x, bubble.y, 3, 45, '255, 214, 170', 'o.o', -90);
+      }
+    }
+  }
+
+  // The words that go with it, typed beside the bear's head.
+  function drinkWords(t) {
+    const head = screenPoint(bear.root.position.x, 1.95 * bear.root.scale.y, bear.root.position.z);
+    const span = Math.max(16 * unit, (screenPoint(0, 0, 0).y - screenPoint(0, 1, 0).y) * 0.2);
+    if (t > 1.5 && t < 2.85) {
+      type(span, '#ffe9c4');
+      const beat = Math.floor((t - 1.5) / 0.5);
+      ctx.fillText('gulp', head.x + (beat % 2 ? 1 : -1) * span * 3.2, head.y - (t % 0.5) * span);
+    } else if (t > 3.05 && t < 3.75) {
+      type(span * 1.35, '#ffffff');
+      ctx.fillText('* ahh~ *', head.x, head.y - span - (t - 3.05) * span);
+    } else if (t > FLING + FLIGHT + 0.9 && t < DRINK) {
+      const spot = bottleSpot();
+      type(span, '#ffe9a8');
+      ctx.fillText('* poof *', spot.x, spot.y - span * (1 + (t - FLING - FLIGHT - 0.9) * 2));
+    }
+  }
+
+  function moveBear(time, delta) {
+    const at = bear.root.position;
+    const turn = value => { bear.root.rotation.y = value; };
+    const start = views.halfWidth + 1.4;
+    const watch = watching();
+    bear.blink(false);
+
+    if (phase === 'walk') {
+      const p = since / WALK;
+      bear.pose('fours', 'fours', 0);
+      at.set(mix(start, SEAT, p), 0, 0);
+      turn(FACING_LEFT + 0.25);
+      walkOn();
+      bear.blink(since % 2.6 < 0.13);
+    } else if (phase === 'sit') {
+      const down = ease(between(since, 0, 0.42));
+      bear.pose('fours', 'sit', down);
+      at.set(SEAT, 0, 0);
+      turn(mix(FACING_LEFT + 0.25, 0, down));
+      const t = since - 0.42;
+      if (t > 0) { // flop: squash, then settle
+        const squash = Math.sin(t * 16) * Math.exp(-t * 6) * 0.2;
+        bear.body.scale.set(1 + squash, 1 - squash, 1 + squash);
+        bear.blink(t < 0.35);
+        if (!dustThrown) {
+          dustThrown = true;
+          for (const side of [-1, 1]) {
+            const p = screenPoint(SEAT + side * 0.55, 0.06, 0.2);
+            throwSpecks(p.x, p.y, 16, 90, '214, 226, 255', ".*'.,", 130, 1.6, side > 0 ? -0.3 : Math.PI + 0.3);
+          }
+        }
+      }
+    } else if (phase === 'wait') {
+      bear.pose('sit', 'sit', 0);
+      at.set(SEAT, 0, 0);
+      turn(0);
+      idle(time);
+    } else if (phase === 'dig') {
+      const rise = ease(between(since, 0, 0.7));
+      if (since < 0.7) bear.pose('sit', 'fours', rise);
+      else bear.pose('fours', 'dig', ease(between(since, 0.7, 1.0)));
+      at.set(SEAT, Math.sin(rise * Math.PI) * 0.16, 0);
+      turn(mix(0, FACING_LEFT + 0.55, rise));
+      bear.parts.head.rotation.y = 0.6 * ease(between(since, 0.5, 1.0)); // face towards us
+      if (since > 1.0) { // paws scoop in turn and the bottom wiggles
+        const beat = (since - 1.0) * 15;
+        bear.parts.armL.rotation.x += Math.sin(beat) * 0.85;
+        bear.parts.armR.rotation.x -= Math.sin(beat) * 0.85;
+        bear.parts.tail.position.x = Math.sin(beat * 0.5) * 0.13;
+        bear.parts.torso.rotation.z = Math.sin(beat * 0.5) * 0.1;
+        bear.parts.head.position.y += Math.sin(beat) * 0.025;
+        // a paw sweeps back while its swing is increasing: throw snow once per stroke
+        const stroke = Math.floor((beat + Math.PI / 2) / Math.PI);
+        if (stroke !== lastStroke) {
+          lastStroke = stroke;
+          scrape(stroke % 2 ? -1 : 1);
+        }
+      }
+    } else if (phase === 'glow') {
+      const back = ease(between(since, 0.9, 1.7));
+      bear.pose('dig', 'sit', ease(between(since, 0.5, 1.2)));
+      at.set(mix(SEAT, 1.5, back), Math.sin(back * Math.PI) * 0.3, 0);
+      turn(mix(FACING_LEFT + 0.5, -0.8, ease(between(since, 0.5, 1.2))));
+      if (since > 1.2) bear.parts.head.rotation.x = 0.12;
+      bear.blink(since > 2 && since < 2.15);
+    } else {
+      // The bear scoots to where it can watch, sits, and looks up.
+      const go = phase === 'grow' ? ease(between(since, 0.1, 2.2)) : 1;
+      bear.pose('sit', 'sit', 0);
+      at.set(mix(1.5, watch.x, go), Math.abs(Math.sin(go * Math.PI * 3)) * 0.18 * (go < 1 ? 1 : 0), mix(0, watch.z, go));
+      turn(mix(-0.8, watch.turn, go));
+      if (phase === 'done') idle(time);
+      bear.parts.head.rotation.x = -0.32 * (phase === 'grow' ? ease(between(since, 1.8, 3)) : 1);
+      if (sip >= 0) {
+        drink(sip, delta);
+        sip += delta;
+        if (sip >= DRINK) sip = -1;
+      }
+    }
+  }
+
+  // ---- The whole story ----
+
+  const flicker = new THREE.Color();
+
+  function draw(time, delta) {
+    if (!W || !H) return;
+    since += delta;
+    if (phase === 'walk' && since >= WALK) setPhase('sit');
+    if (phase === 'sit' && since >= SIT) setPhase('wait');
+    if (phase === 'dig' && since >= DIG) setPhase('glow');
+    if (phase === 'glow' && since >= GLOW) setPhase('grow');
+    if (phase === 'grow' && since >= GROW) {
+      setPhase('done');
+      if (!still.matches) {
+        const top = screenPoint(0, 5.82, 0);
+        throwSpecks(top.x, top.y, 46, 220, '255, 236, 170', '*+.', 60);
+      }
+    }
+
+    const growing = phase === 'grow' || phase === 'done';
+    const p = phase === 'grow' ? since / GROW : phase === 'done' ? 1 : 0;
+    const grown = ease(between(p, 0, 0.86));  // how far the tree has come up
+    const pull = ease(between(p, 0.04, 0.8)); // how far the camera has drawn back
+    const night = ease(between(p, 0.15, 0.95));
+    look(pull);
+    moveBear(time, delta);
+    // Larger while watching, so that what it does by the tree is easy to see.
+    bear.root.scale.setScalar(growing ? mix(1, watching().size, phase === 'grow' ? ease(between(since, 0.1, 2.2)) : 1) : 1);
+    bear.settle();
+
+    // The hole, and the light that seeps out of it.
+    const dug = phase === 'dig' ? between(since, 1.1, DIG) : phase === 'glow' || growing ? 1 : 0;
+    pit.root.visible = dug > 0 && grown < 0.55;
+    pit.root.scale.set(0.3 + 0.7 * dug, dug, 0.3 + 0.7 * dug);
+    pit.heap.visible = dug > 0.25;
+    // the dug snow piles up behind the bear (undoing the hole's own scaling)
+    pit.heap.position.set(1.62 / pit.root.scale.x, 0, -0.62 / pit.root.scale.z);
+    const shine = phase === 'glow' ? since / GLOW : growing ? 1 - between(p, 0.35, 0.8) : 0;
+    const blinking = phase === 'glow' && since < 1.2 ? (Math.sin(since * 21) > -0.3 ? 1 : 0.25) : 1;
+    pit.light.visible = shine > 0;
+    pit.light.scale.setScalar((0.12 + 0.88 * shine) * blinking);
+    lamp.intensity = 3.5 * shine * blinking;
+
+    // The tree comes up like a sprout, then spreads.
+    tree.visible = base.visible = grown > 0;
+    tree.scale.set(Math.max(0.01, grown ** 1.35), Math.max(0.01, grown), Math.max(0.01, grown ** 1.35));
+    tree.rotation.y = time * 0.25;
+    base.scale.setScalar(Math.max(0.01, ease(between(p, 0.35, 0.8))));
+    base.visible = p > 0.35;
+    if (tree.visible) {
+      lights.forEach((light, i) => {
+        const on = Math.sin(time * light.speed + light.phase) > -0.6;
+        bulbs.setColorAt(i, flicker.copy(light.color).multiplyScalar(on ? 1 : 0.4));
+      });
+      bulbs.instanceColor.needsUpdate = true;
+    }
+    cross.visible = phase === 'done';
+    cross.scale.setScalar(1.22 + (phase === 'done' && !still.matches ? 0.5 * Math.max(0, 1 - since * 2) : 0));
+
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = NIGHT;
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    if (night > 0) {
+      ctx.globalAlpha = night;
+      ctx.drawImage(scenery.canvas, 0, 0);
+      ctx.globalAlpha = 1;
+      for (const t of twinkles) {
+        const bright = 0.5 + 0.5 * Math.sin(time * 2.5 + t.phase);
+        type(13 * unit, `rgba(255, 250, 220, ${(0.2 + 0.7 * bright) * night})`);
+        ctx.fillText(bright > 0.75 ? '*' : '+', t.x, t.y);
+      }
+    }
+    if (night > 0) { // loose snow skating over the ground
+      type(12 * unit, `rgba(220, 232, 255, ${0.5 * night})`);
+      for (let i = 0; i < 70; i++) {
+        const x = (noise(i, 9) * W - time * (30 + noise(i, 11) * 60) * unit) % W;
+        const y = skyline + (0.1 + noise(i, 10) * 0.6) * (H - skyline) + Math.sin(time * 2 + i) * 3 * unit;
+        ctx.fillText(i % 3 ? '~' : '-', x < 0 ? x + W : x, y);
+      }
+    }
+    if (night < 1) { // the bare dark plain
+      ctx.font = `${11 * unit}px ${FONT}`;
+      for (const d of dirtFloor) {
+        const at = screenPoint(d.x, 0, d.z);
+        ctx.fillStyle = `rgba(122, 136, 190, ${0.85 * d.fade * (1 - night)})`;
+        ctx.fillText(d.ch, at.x, at.y);
+      }
+    }
+    const snowing = 0.8 + 0.2 * night;
+    const density = 0.55 + 0.45 * night;   // lighter on the opening plain, heavy once the tree is up
+    snow(false, time, delta, snowing, density);
+
+    const mouth = screenPoint(0, 0.05, 0);
+    const span = screenPoint(0, 0, 0).y - screenPoint(0, 1, 0).y; // pixels per scene unit
+    if (shine > 0) aura(mouth.x, mouth.y, span * (0.3 + 1.5 * shine), shine * blinking * 0.8, undefined, time);
+
+    if (phase === 'done') {
+      const top = screenPoint(0, 5.82, 0);
+      aura(top.x, top.y, span * 0.85, 0.5 + 0.06 * Math.sin(time * 2), '255, 226, 160', time * 0.4);
+    }
+    pawPrints(1 - night);
+    typeScene();
+
+    // Beams rising out of the hole.
+    const beams = phase === 'glow' ? between(since, 0.8, GLOW) : phase === 'grow' ? 1 - between(p, 0.2, 0.7) : 0;
+    if (beams > 0) {
+      ctx.font = `bold ${15 * unit}px ${FONT}`;
+      for (let i = -4; i <= 4; i++) {
+        const length = Math.floor(beams * (14 - Math.abs(i) * 2));
+        for (let k = 0; k < length; k++) {
+          const flow = (k + time * 9 + noise(i, 3) * 7) % 5;
+          if (flow > 3.2) continue;
+          ctx.fillStyle = `rgba(255, 244, 196, ${Math.min(1, (1 - k / length) * beams * 1.5)})`;
+          ctx.fillText(flow < 1 ? '*' : Math.abs(i) < 2 ? '|' : ':', mouth.x + i * span * 0.075 * (1 + k * 0.05), mouth.y - k * 12 * unit);
+        }
+      }
+    }
+    if (phase === 'grow' && Math.random() < delta * 30 && grown < 1) {
+      const at = screenPoint((Math.random() - 0.5) * 2.6 * grown, 5.4 * grown, 0.5);
+      throwSpecks(at.x, at.y, 2, 45, '255, 226, 150', '*+.', 40);
+    }
+
+    if (phase === 'done') { // rays of the cross, typed outwards on the diagonals
+      const top = screenPoint(0, 5.82, 0);
+      ctx.font = `bold ${12 * unit}px ${FONT}`;
+      for (let i = 0; i < 4; i++) {
+        const angle = Math.PI / 4 + i * Math.PI / 2;
+        const count = Math.round(4 + Math.sin(time * 2.4 + i * 1.7));
+        for (let k = 0; k < count; k++) {
+          const far = span * (0.2 + k * 0.1);
+          ctx.fillStyle = `rgba(255, 244, 210, ${1 - k / (count + 1)})`;
+          ctx.fillText(i % 2 ? '/' : '\\', top.x + Math.cos(angle) * far, top.y + Math.sin(angle) * far);
+        }
+      }
+      ctx.globalAlpha = still.matches ? 1 : ease(between(since, 0.2, 1.4));
+      ctx.drawImage(greeting.canvas, 0, 0);
+      ctx.globalAlpha = 1;
+    }
+
+    // Keyboard focus is marked with typed corners round the bear.
+    if (!tapButton.hidden && tapButton.matches(':focus-visible')) {
+      const x = tapButton.offsetLeft * unit, y = tapButton.offsetTop * unit;
+      const w = tapButton.offsetWidth * unit, h = tapButton.offsetHeight * unit;
+      type(18 * unit, '#ffd966');
+      for (const [ch, px, py] of [['+--', x, y], ['--+', x + w, y], ['+--', x, y + h], ['--+', x + w, y + h]]) ctx.fillText(ch, px, py);
+    }
+
+    if (sip >= 0) drinkWords(sip);
+
+    drawSpecks(delta);
+    snow(true, time, delta, snowing, density);
+  }
+
+  let frame = 0, last = 0, clock = 0;
+
+  function tick(now) {
+    frame = requestAnimationFrame(tick);
+    if (now - last < 32) return; // about 30 frames a second
+    const delta = Math.min((now - last) / 1000, 0.1);
+    last = now;
+    clock += delta;
+    draw(clock, delta);
+  }
+
+  function run() {
+    cancelAnimationFrame(frame);
+    if (still.matches) {
+      if (phase === 'walk' || phase === 'sit') setPhase('wait');
+      else if (phase !== 'wait') setPhase('done');
+      else draw(0, 0);
+    } else frame = requestAnimationFrame(tick);
+  }
+
+  // Tapping while the bear walks skips to where it sits; tapping the bear starts the digging.
+  const skip = () => setPhase('wait');
+  stage.addEventListener('click', () => { if (phase === 'walk' || phase === 'sit') skip(); });
+  document.addEventListener('keydown', event => {
+    if ((phase === 'walk' || phase === 'sit') && (event.key === 'Enter' || event.key === ' ' || event.key === 'Escape')) {
+      event.preventDefault();
+      skip();
+    }
+  });
+  tapButton.addEventListener('click', event => {
+    event.stopPropagation();
+    if (phase === 'wait') setPhase(still.matches ? 'done' : 'dig');
+    else if (phase === 'done' && sip < 0) { sip = 0; landed = vanished = false; }
+  });
+  tapButton.addEventListener('focus', () => { if (still.matches) draw(0, 0); });
+
+  renderer.domElement.addEventListener('webglcontextlost', event => {
+    cancelAnimationFrame(frame);
+    showFallback(event.type);
+  });
+  still.addEventListener('change', run);
+  new ResizeObserver(() => { resize(); if (still.matches) draw(0, 0); }).observe(stage);
+
+  clearTimeout(slowTimer);
+  fallback.hidden = true;
+  document.body.classList.remove('static');
+  resize();
+  setPhase(still.matches ? 'wait' : 'walk');
+  draw(0, 0);
+  run();
+}
+</script>
+</body>
+</html>
